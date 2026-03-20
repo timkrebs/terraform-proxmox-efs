@@ -1,0 +1,4 @@
+proxmox_api_url   = "https://192.168.1.100:8006"
+proxmox_api_token = "root@pam!terraform=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+ssh_private_key   = "~/.ssh/id_rsa"
+ssh_public_key    = "ssh-rsa AAAA..."

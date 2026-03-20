@@ -1,0 +1,135 @@
+#cloud-config
+
+package_update: true
+
+packages:
+  - nfs-kernel-server
+  - nfs-common
+
+write_files:
+  - path: /opt/efs/setup-nfs.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      EXPORT_PATH="${export_path}"
+      NFS_OPTIONS="${nfs_options}"
+      VM_CORES="${vm_cores}"
+
+      echo "[EFS] Setting up NFS server for instance: ${identifier}"
+
+      # -----------------------------------------------------------------------
+      # Create export directory
+      # -----------------------------------------------------------------------
+      mkdir -p "$EXPORT_PATH"
+      chmod 0777 "$EXPORT_PATH"
+      chown nobody:nogroup "$EXPORT_PATH"
+      echo "[EFS] Created export directory: $EXPORT_PATH"
+
+      # -----------------------------------------------------------------------
+      # Generate /etc/exports
+      # -----------------------------------------------------------------------
+      cat > /etc/exports <<'EXPORTS'
+      %{ for cidr in allowed_cidrs ~}
+      ${export_path} ${cidr}(${nfs_options})
+      %{ endfor ~}
+      EXPORTS
+
+      # Remove leading whitespace from heredoc
+      sed -i 's/^[[:space:]]*//' /etc/exports
+      echo "[EFS] Generated /etc/exports:"
+      cat /etc/exports
+
+      # -----------------------------------------------------------------------
+      # Configure NFS server performance settings
+      # -----------------------------------------------------------------------
+      cat > /etc/default/nfs-kernel-server <<NFSCONF
+      RPCNFSDCOUNT=$VM_CORES
+      RPCNFSDPRIORITY=0
+      RPCMOUNTDOPTS="--manage-gids"
+      NEED_SVCGSSD=""
+      RPCSVCGSSDOPTS=""
+      NFSCONF
+
+      echo "[EFS] Configured NFS server with $VM_CORES threads"
+
+      # -----------------------------------------------------------------------
+      # Configure NFS to use fixed ports for firewall compatibility
+      # -----------------------------------------------------------------------
+      cat > /etc/default/nfs-common <<NFSCOMMON
+      STATDOPTS="--port 32765 --outgoing-port 32766"
+      NEED_IDMAPD=yes
+      NEED_GSSD=""
+      NFSCOMMON
+
+      mkdir -p /etc/systemd/system/rpc-statd.service.d
+      cat > /etc/systemd/system/rpc-statd.service.d/override.conf <<STATD
+      [Service]
+      ExecStart=
+      ExecStart=/sbin/rpc.statd --port 32765 --outgoing-port 32766
+      STATD
+
+      # Configure lockd ports
+      cat > /etc/modprobe.d/nfs-lockd.conf <<LOCKD
+      options lockd nlm_udpport=32768 nlm_tcpport=32768
+      LOCKD
+
+      # Configure mountd port
+      sed -i 's/^RPCMOUNTDOPTS=.*/RPCMOUNTDOPTS="--manage-gids --port 32767"/' /etc/default/nfs-kernel-server
+
+      echo "[EFS] Configured fixed NFS ports (statd=32765, mountd=32767, lockd=32768)"
+
+      # -----------------------------------------------------------------------
+      # Enable and restart NFS server
+      # -----------------------------------------------------------------------
+      systemctl daemon-reload
+      systemctl enable nfs-kernel-server
+      systemctl restart nfs-kernel-server
+      echo "[EFS] NFS server enabled and started"
+
+      # -----------------------------------------------------------------------
+      # Apply exports
+      # -----------------------------------------------------------------------
+      exportfs -ra
+      echo "[EFS] Exports applied:"
+      exportfs -v
+
+      # -----------------------------------------------------------------------
+      # Configure iptables firewall rules for NFS
+      # -----------------------------------------------------------------------
+      %{ for cidr in allowed_cidrs ~}
+      # NFS (port 2049)
+      iptables -A INPUT -p tcp -s ${cidr} --dport 2049 -j ACCEPT
+      iptables -A INPUT -p udp -s ${cidr} --dport 2049 -j ACCEPT
+      # RPCBind (port 111)
+      iptables -A INPUT -p tcp -s ${cidr} --dport 111 -j ACCEPT
+      iptables -A INPUT -p udp -s ${cidr} --dport 111 -j ACCEPT
+      # statd (port 32765)
+      iptables -A INPUT -p tcp -s ${cidr} --dport 32765 -j ACCEPT
+      iptables -A INPUT -p udp -s ${cidr} --dport 32765 -j ACCEPT
+      # mountd (port 32767)
+      iptables -A INPUT -p tcp -s ${cidr} --dport 32767 -j ACCEPT
+      iptables -A INPUT -p udp -s ${cidr} --dport 32767 -j ACCEPT
+      # lockd (port 32768)
+      iptables -A INPUT -p tcp -s ${cidr} --dport 32768 -j ACCEPT
+      iptables -A INPUT -p udp -s ${cidr} --dport 32768 -j ACCEPT
+      %{ endfor ~}
+
+      echo "[EFS] Firewall rules configured for NFS access"
+
+      # -----------------------------------------------------------------------
+      # Persist iptables rules
+      # -----------------------------------------------------------------------
+      if command -v netfilter-persistent &> /dev/null; then
+        netfilter-persistent save
+      elif command -v iptables-save &> /dev/null; then
+        iptables-save > /etc/iptables/rules.v4 2>/dev/null || \
+          iptables-save > /etc/iptables.rules 2>/dev/null || true
+      fi
+
+      echo "[EFS] NFS server setup complete"
+      echo "[EFS] Mount with: mount -t nfs4 <server_ip>:${export_path} /mnt/efs"
+
+runcmd:
+  - bash /opt/efs/setup-nfs.sh
